@@ -29,6 +29,12 @@ const String serverUsersUrl = 'http://49.212.175.205:8081/api/auth0-trial/users'
 /// 選べるコース
 const List<String> courseList = <String>['standard', 'medium', 'premium'];
 
+/// 205 の Laravel（toyohide_laravel）の、【管理者だけ】会員番号を発行する API
+const String serverMemberNumbersUrl = 'http://49.212.175.205:8081/api/auth0-trial/member-numbers';
+
+/// 会員番号の人（メールアドレスなし）の入れ物（Auth0 のデータベース接続の名前）
+const String memberNumberConnection = 'member-number-users';
+
 void main() {
   runApp(const Auth0TrialApp());
 }
@@ -130,7 +136,8 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   /// ログイン：Auth0 のログイン画面を開き、終わったら通行証を受け取る
-  Future<void> login() async {
+  /// connection を渡すと、その接続（例 member-number-users）のログイン画面で開く。渡さなければメールの人の接続
+  Future<void> login({String? connection}) async {
     try {
       final Credentials result = await auth0
           .webAuthentication(scheme: auth0CallbackScheme)
@@ -138,6 +145,7 @@ class _LoginPageState extends State<LoginPage> {
             audience: auth0ApiAudience,
             // offline_access：通行証を更新するための券（リフレッシュトークン）も一緒にもらう
             scopes: <String>{'openid', 'profile', 'email', 'offline_access'},
+            parameters: connection == null ? <String, String>{} : <String, String>{'connection': connection},
           );
       // 確認用：通行証（ID トークン）の中身をすべてコンソールに出す
       // debugPrint('ID トークンの中身: ${const JsonEncoder.withIndent('  ').convert(readIdTokenPayload(result.idToken))}');
@@ -394,6 +402,14 @@ class _LoginPageState extends State<LoginPage> {
               ],
               const SizedBox(height: 24),
               ElevatedButton(onPressed: isLoggedIn ? logout : login, child: Text(isLoggedIn ? 'ログアウト' : 'ログイン')),
+              // 会員番号の人（メールアドレスなし）は、会員番号用の接続のログイン画面で開く
+              if (!isLoggedIn) ...<Widget>[
+                const SizedBox(height: 16),
+                ElevatedButton(
+                  onPressed: () => login(connection: memberNumberConnection),
+                  child: const Text('会員番号でログイン'),
+                ),
+              ],
               if (errorMessage.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 24),
                 Text(errorMessage, style: const TextStyle(color: Colors.red)),
@@ -415,12 +431,19 @@ String formatDate(DateTime date) {
 
 /// 利用者一覧の1人分（205 の Laravel の /api/auth0-trial/users が返す形）
 class TrialUser {
-  TrialUser({required this.userId, required this.email, required this.course, required this.courseExpiresAt});
+  TrialUser({
+    required this.userId,
+    required this.email,
+    required this.course,
+    required this.courseExpiresAt,
+    this.username,
+  });
 
   factory TrialUser.fromJson(Map<String, dynamic> json) {
     return TrialUser(
       userId: (json['user_id'] ?? '').toString(),
       email: (json['email'] ?? '').toString(),
+      username: json['username']?.toString(),
       course: json['course']?.toString(),
       courseExpiresAt: json['course_expires_at']?.toString(),
     );
@@ -429,8 +452,14 @@ class TrialUser {
   /// Auth0 の利用者ID（例 auth0|6b1743a2150efedd5e849e71）
   final String userId;
 
-  /// メールアドレス
+  /// メールアドレス（会員番号の人は空文字）
   final String email;
+
+  /// 会員番号（Auth0 のユーザー名）。メールの人は null
+  final String? username;
+
+  /// 一覧などに出す名前：メールアドレスがあればメールアドレス、なければ会員番号
+  String get displayName => email.isNotEmpty ? email : '会員番号: ${username ?? '(なし)'}';
 
   /// コース（standard / medium / premium）。書かれていなければ null
   final String? course;
@@ -439,7 +468,13 @@ class TrialUser {
   final String? courseExpiresAt;
 
   Map<String, dynamic> toJson() {
-    return <String, dynamic>{'user_id': userId, 'email': email, 'course': course, 'course_expires_at': courseExpiresAt};
+    return <String, dynamic>{
+      'user_id': userId,
+      'email': email,
+      'username': username,
+      'course': course,
+      'course_expires_at': courseExpiresAt,
+    };
   }
 }
 
@@ -548,7 +583,7 @@ class _UserManagementPageState extends State<UserManagementPage> {
         return StatefulBuilder(
           builder: (BuildContext context, StateSetter setDialogState) {
             return AlertDialog(
-              title: Text(user.email),
+              title: Text(user.displayName),
               content: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -615,6 +650,7 @@ class _UserManagementPageState extends State<UserManagementPage> {
                               TrialUser(
                                 userId: user.userId,
                                 email: user.email,
+                                username: user.username,
                                 course: selectedCourse,
                                 courseExpiresAt: selectedExpiresAt == null ? null : formatDate(selectedExpiresAt!),
                               ),
@@ -643,6 +679,51 @@ class _UserManagementPageState extends State<UserManagementPage> {
     // }
   }
 
+  /// 【管理者だけ】会員番号を発行する：205 の Laravel に頼み、発行できたら番号と初期パスワードをダイアログで見せる
+  Future<void> issueMemberNumber() async {
+    String message;
+    try {
+      final http.Response response = await http.post(
+        Uri.parse(serverMemberNumbersUrl),
+        headers: <String, String>{'Authorization': 'Bearer ${widget.accessToken}', 'Accept': 'application/json'},
+      );
+      final Map<String, dynamic> decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode == 200 && decoded['result'] == 'ok') {
+        final String memberNumber = (decoded['username'] ?? '').toString();
+        message = '会員番号：$memberNumber\n初期パスワード：0000\n\nこの番号とパスワードを、会員の方にお伝えください。';
+        // 一覧にすぐ足す（Auth0 の一覧は反映が数秒遅れるので、読み直しは待たない）
+        if (mounted) {
+          setState(() {
+            userList = <TrialUser>[
+              TrialUser(
+                userId: (decoded['user_id'] ?? '').toString(),
+                email: '',
+                username: memberNumber,
+                course: 'standard',
+                courseExpiresAt: null,
+              ),
+              ...userList,
+            ];
+          });
+        }
+      } else {
+        message = '発行できませんでした\nHTTP ${response.statusCode} / ${decoded['message'] ?? ''}';
+      }
+    } catch (e) {
+      message = '発行できませんでした: $e';
+    }
+    if (!mounted) {
+      return;
+    }
+    // 結果のダイアログ（外をタップすれば閉じる）
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(title: const Text('会員番号の発行'), content: Text(message));
+      },
+    );
+  }
+
   /// 一覧の中の同じ利用者IDの行を、渡した内容に置き換える
   void replaceUserInList(TrialUser updatedUser) {
     if (!mounted) {
@@ -660,6 +741,8 @@ class _UserManagementPageState extends State<UserManagementPage> {
         title: const Text('利用者一覧'),
         actions: <Widget>[
           // 再読み込み：Auth0 から一覧を読み直す
+          // 会員番号を発行（メールアドレスを持たない人用）
+          IconButton(onPressed: isLoading ? null : issueMemberNumber, icon: const Icon(Icons.person_add)),
           IconButton(onPressed: isLoading ? null : loadUserList, icon: const Icon(Icons.refresh)),
         ],
       ),
@@ -678,7 +761,7 @@ class _UserManagementPageState extends State<UserManagementPage> {
               itemBuilder: (BuildContext context, int index) {
                 final TrialUser user = userList[index];
                 return ListTile(
-                  title: Text(user.email),
+                  title: Text(user.displayName),
                   subtitle: Text('コース: ${user.course ?? '(なし)'} / 期限: ${user.courseExpiresAt ?? '(なし)'}'),
                   trailing: const Icon(Icons.edit),
                   onTap: () => openCourseDialog(user),
