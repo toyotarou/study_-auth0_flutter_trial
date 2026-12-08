@@ -23,6 +23,12 @@ const String auth0ApiAudience = 'https://auth0-flutter-trial-api.example.com';
 /// 205 の Laravel（toyohide_laravel）の、通行証を確かめて中身を返す API
 const String serverMeUrl = 'http://49.212.175.205:8081/api/auth0-trial/me';
 
+/// 205 の Laravel（toyohide_laravel）の、【管理者だけ】利用者一覧の API（コース変更は、この後ろに /{利用者ID}/course を付ける）
+const String serverUsersUrl = 'http://49.212.175.205:8081/api/auth0-trial/users';
+
+/// 選べるコース
+const List<String> courseList = <String>['standard', 'medium', 'premium'];
+
 void main() {
   runApp(const Auth0TrialApp());
 }
@@ -51,6 +57,10 @@ class _LoginPageState extends State<LoginPage> {
   /// ログインに成功したときに Auth0 から受け取る通行証（トークン）一式。未ログインなら null
   Credentials? credentials;
 
+  /// 通行証を更新するための券（リフレッシュトークン）。ログインしていなければ null
+  /// 更新のときに新しい券が返ってこないこともあるので、通行証とは別に取っておく
+  String? savedRefreshToken;
+
   /// サーバ（205 の Laravel）から返ってきた内容。まだ呼んでいなければ空文字
   String serverResponseText = '';
 
@@ -62,11 +72,16 @@ class _LoginPageState extends State<LoginPage> {
     try {
       final Credentials result = await auth0
           .webAuthentication(scheme: auth0CallbackScheme)
-          .login(audience: auth0ApiAudience);
+          .login(
+            audience: auth0ApiAudience,
+            // offline_access：通行証を更新するための券（リフレッシュトークン）も一緒にもらう
+            scopes: <String>{'openid', 'profile', 'email', 'offline_access'},
+          );
       // 確認用：通行証（ID トークン）の中身をすべてコンソールに出す
       // debugPrint('ID トークンの中身: ${const JsonEncoder.withIndent('  ').convert(readIdTokenPayload(result.idToken))}');
       setState(() {
         credentials = result;
+        savedRefreshToken = result.refreshToken;
         errorMessage = '';
       });
     } on WebAuthenticationException catch (e) {
@@ -82,12 +97,45 @@ class _LoginPageState extends State<LoginPage> {
       await auth0.webAuthentication(scheme: auth0CallbackScheme).logout();
       setState(() {
         credentials = null;
+        savedRefreshToken = null;
         serverResponseText = '';
         errorMessage = '';
       });
     } on WebAuthenticationException catch (e) {
       setState(() {
         errorMessage = 'ログアウト失敗: ${e.code} / ${e.message}';
+      });
+    }
+  }
+
+  /// 通行証を更新：取っておいた券（リフレッシュトークン）を Auth0 に見せて、新しい通行証に取り替える
+  /// 更新のときにも Action（add_course_to_token）が動くので、書き換えた後のコース・期限・役割が入る
+  Future<void> refreshCredentials() async {
+    final String? refreshToken = savedRefreshToken;
+    if (credentials == null || refreshToken == null) {
+      setState(() {
+        errorMessage = '通行証を更新するための券がありません。ログインし直してください';
+      });
+      return;
+    }
+    try {
+      final Credentials result = await auth0.api.renewCredentials(refreshToken: refreshToken);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        credentials = result;
+        // 新しい券が返ってきたときだけ取り替える（返ってこなければ今の券を使い続ける）
+        savedRefreshToken = result.refreshToken ?? refreshToken;
+        serverResponseText = '';
+        errorMessage = '';
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        errorMessage = '通行証の更新に失敗: ${e.statusCode} / ${e.message}';
       });
     }
   }
@@ -212,11 +260,30 @@ class _LoginPageState extends State<LoginPage> {
                 // 役割（Auth0 のロール）による出し分け
                 const SizedBox(height: 16),
                 Text('役割: ${roles.isEmpty ? '(なし)' : roles.join(', ')}'),
+                // if (isAdmin)
+                //   const Text(
+                //     '管理者メニュー（ステップ11で作ります）',
+                //     style: TextStyle(color: Colors.blue, fontWeight: FontWeight.bold),
+                //   ),
+                // 管理者メニュー：利用者一覧（コースと期限の変更）を開く
                 if (isAdmin)
-                  const Text(
-                    '管理者メニュー（ステップ11で作ります）',
-                    style: TextStyle(color: Colors.blue, fontWeight: FontWeight.bold),
+                  ElevatedButton(
+                    onPressed: () {
+                      Navigator.of(context)
+                          .push(
+                            MaterialPageRoute<void>(
+                              builder: (BuildContext context) =>
+                                  UserManagementPage(accessToken: credentials!.accessToken),
+                            ),
+                          )
+                          // 利用者一覧から戻ってきたら通行証を更新する（自分のコースを変えたときに、ホーム画面へすぐ反映させるため）
+                          .then((_) => refreshCredentials());
+                    },
+                    child: const Text('利用者一覧'),
                   ),
+                // 通行証を更新する（他の管理者にコースを変えてもらったときなどに、ログアウトせずに反映させる）
+                const SizedBox(height: 16),
+                ElevatedButton(onPressed: refreshCredentials, child: const Text('通行証を更新')),
                 // サーバ（205 の Laravel）に通行証を見せて、中身を確かめてもらう
                 const SizedBox(height: 16),
                 ElevatedButton(onPressed: callServerMe, child: const Text('サーバに確認')),
@@ -232,6 +299,289 @@ class _LoginPageState extends State<LoginPage> {
           ),
         ),
       ),
+    );
+  }
+}
+
+//////////////////////////////////////////////////
+
+/// 日付を 2027-01-31 の形の文字列にする
+String formatDate(DateTime date) {
+  return '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+}
+
+/// 利用者一覧の1人分（205 の Laravel の /api/auth0-trial/users が返す形）
+class TrialUser {
+  TrialUser({required this.userId, required this.email, required this.course, required this.courseExpiresAt});
+
+  factory TrialUser.fromJson(Map<String, dynamic> json) {
+    return TrialUser(
+      userId: (json['user_id'] ?? '').toString(),
+      email: (json['email'] ?? '').toString(),
+      course: json['course']?.toString(),
+      courseExpiresAt: json['course_expires_at']?.toString(),
+    );
+  }
+
+  /// Auth0 の利用者ID（例 auth0|6b1743a2150efedd5e849e71）
+  final String userId;
+
+  /// メールアドレス
+  final String email;
+
+  /// コース（standard / medium / premium）。書かれていなければ null
+  final String? course;
+
+  /// コースの期限（例 2027-01-31）。書かれていなければ null
+  final String? courseExpiresAt;
+
+  Map<String, dynamic> toJson() {
+    return <String, dynamic>{'user_id': userId, 'email': email, 'course': course, 'course_expires_at': courseExpiresAt};
+  }
+}
+
+//////////////////////////////////////////////////
+
+/// 【管理者だけ】利用者一覧。行を押すと、コースと期限を変えるダイアログが開く
+class UserManagementPage extends StatefulWidget {
+  const UserManagementPage({super.key, required this.accessToken});
+
+  /// サーバに見せる通行証（アクセストークン）
+  final String accessToken;
+
+  @override
+  State<UserManagementPage> createState() => _UserManagementPageState();
+}
+
+class _UserManagementPageState extends State<UserManagementPage> {
+  /// 一覧を読み込み中か
+  bool isLoading = true;
+
+  /// 画面に出すエラーメッセージ。エラーがなければ空文字
+  String errorMessage = '';
+
+  /// 利用者の一覧
+  List<TrialUser> userList = <TrialUser>[];
+
+  @override
+  void initState() {
+    super.initState();
+    loadUserList();
+  }
+
+  /// 205 の Laravel から利用者の一覧を読み込む
+  Future<void> loadUserList() async {
+    setState(() {
+      isLoading = true;
+      errorMessage = '';
+    });
+    try {
+      final http.Response response = await http.get(
+        Uri.parse(serverUsersUrl),
+        headers: <String, String>{'Authorization': 'Bearer ${widget.accessToken}', 'Accept': 'application/json'},
+      );
+      final Map<String, dynamic> decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (!mounted) {
+        return;
+      }
+      if (response.statusCode == 200 && decoded['result'] == 'ok') {
+        final List<dynamic> rawUserList = (decoded['users'] as List<dynamic>?) ?? <dynamic>[];
+        setState(() {
+          userList = rawUserList.whereType<Map<String, dynamic>>().map(TrialUser.fromJson).toList();
+          isLoading = false;
+        });
+      } else {
+        setState(() {
+          errorMessage = 'HTTP ${response.statusCode} / ${decoded['message'] ?? ''}';
+          isLoading = false;
+        });
+      }
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        errorMessage = '一覧の読み込みに失敗しました: $e';
+        isLoading = false;
+      });
+    }
+  }
+
+  /// 205 の Laravel に、コースと期限の書き換えを頼む。うまくいけば空文字、だめならエラーメッセージを返す
+  Future<String> updateCourse(TrialUser user, String course, DateTime? courseExpiresAt) async {
+    try {
+      final http.Response response = await http.patch(
+        Uri.parse('$serverUsersUrl/${Uri.encodeComponent(user.userId)}/course'),
+        headers: <String, String>{
+          'Authorization': 'Bearer ${widget.accessToken}',
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode(<String, dynamic>{
+          'course': course,
+          'course_expires_at': courseExpiresAt == null ? null : formatDate(courseExpiresAt),
+        }),
+      );
+      final Map<String, dynamic> decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode == 200 && decoded['result'] == 'ok') {
+        return '';
+      }
+      return 'HTTP ${response.statusCode} / ${decoded['message'] ?? ''}';
+    } catch (e) {
+      return '送信に失敗しました: $e';
+    }
+  }
+
+  /// コースと期限を変えるダイアログを開く（外をタップすれば閉じる）
+  Future<void> openCourseDialog(TrialUser user) async {
+    String selectedCourse = courseList.contains(user.course) ? user.course! : 'standard';
+    DateTime? selectedExpiresAt = user.courseExpiresAt == null ? null : DateTime.tryParse(user.courseExpiresAt!);
+    String dialogErrorMessage = '';
+    bool isSending = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setDialogState) {
+            return AlertDialog(
+              title: Text(user.email),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Text('コース'),
+                  DropdownButton<String>(
+                    value: selectedCourse,
+                    isExpanded: true,
+                    items: courseList
+                        .map((String course) => DropdownMenuItem<String>(value: course, child: Text(course)))
+                        .toList(),
+                    onChanged: (String? value) {
+                      if (value != null) {
+                        setDialogState(() => selectedCourse = value);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 16),
+                  const Text('期限'),
+                  Text(selectedExpiresAt == null ? '(なし)' : formatDate(selectedExpiresAt!)),
+                  Wrap(
+                    children: <Widget>[
+                      TextButton(
+                        onPressed: () async {
+                          final DateTime? picked = await showDatePicker(
+                            context: context,
+                            initialDate: selectedExpiresAt ?? DateTime.now(),
+                            firstDate: DateTime(2020),
+                            lastDate: DateTime(2100),
+                          );
+                          if (picked != null) {
+                            setDialogState(() => selectedExpiresAt = picked);
+                          }
+                        },
+                        child: const Text('日付を選択'),
+                      ),
+                      TextButton(
+                        onPressed: () => setDialogState(() => selectedExpiresAt = null),
+                        child: const Text('期限なし'),
+                      ),
+                    ],
+                  ),
+                  if (dialogErrorMessage.isNotEmpty)
+                    Text(dialogErrorMessage, style: const TextStyle(color: Colors.red)),
+                ],
+              ),
+              actions: <Widget>[
+                ElevatedButton(
+                  onPressed: isSending
+                      ? null
+                      : () async {
+                          setDialogState(() {
+                            isSending = true;
+                            dialogErrorMessage = '';
+                          });
+                          final String resultMessage = await updateCourse(user, selectedCourse, selectedExpiresAt);
+                          if (!dialogContext.mounted) {
+                            return;
+                          }
+                          if (resultMessage.isEmpty) {
+                            // 書き換えに成功したら、その行の表示をすぐに置き換える
+                            // （Auth0 の一覧は反映が数秒遅れるので、ここで読み直すと古い値が返ってくることがある）
+                            replaceUserInList(
+                              TrialUser(
+                                userId: user.userId,
+                                email: user.email,
+                                course: selectedCourse,
+                                courseExpiresAt: selectedExpiresAt == null ? null : formatDate(selectedExpiresAt!),
+                              ),
+                            );
+                            Navigator.of(dialogContext).pop();
+                          } else {
+                            setDialogState(() {
+                              isSending = false;
+                              dialogErrorMessage = resultMessage;
+                            });
+                          }
+                        },
+                  child: const Text('送信'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    // // ダイアログを閉じたら一覧を読み直す（書き換えた結果を表示するため）
+    // // → Auth0 の一覧は反映が数秒遅れて古い値が返ってくるので、送信成功時に replaceUserInList で置き換える形に変えた
+    // if (mounted) {
+    //   await loadUserList();
+    // }
+  }
+
+  /// 一覧の中の同じ利用者IDの行を、渡した内容に置き換える
+  void replaceUserInList(TrialUser updatedUser) {
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      userList = userList.map((TrialUser user) => user.userId == updatedUser.userId ? updatedUser : user).toList();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('利用者一覧'),
+        actions: <Widget>[
+          // 再読み込み：Auth0 から一覧を読み直す
+          IconButton(onPressed: isLoading ? null : loadUserList, icon: const Icon(Icons.refresh)),
+        ],
+      ),
+      body: isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : errorMessage.isNotEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(errorMessage, style: const TextStyle(color: Colors.red)),
+              ),
+            )
+          : ListView.separated(
+              itemCount: userList.length,
+              separatorBuilder: (BuildContext context, int index) => const Divider(height: 1),
+              itemBuilder: (BuildContext context, int index) {
+                final TrialUser user = userList[index];
+                return ListTile(
+                  title: Text(user.email),
+                  subtitle: Text('コース: ${user.course ?? '(なし)'} / 期限: ${user.courseExpiresAt ?? '(なし)'}'),
+                  trailing: const Icon(Icons.edit),
+                  onTap: () => openCourseDialog(user),
+                );
+              },
+            ),
     );
   }
 }
