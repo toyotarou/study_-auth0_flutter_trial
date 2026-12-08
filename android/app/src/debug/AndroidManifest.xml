@@ -4,4 +4,6 @@
          to allow setting breakpoints, to provide hot reload, etc.
     -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- お試し用：205 の API が http（暗号化なし）なので、デバッグで動かすときだけ http の通信を許す -->
+    <application android:usesCleartextTraffic="true"/>
 </manifest>

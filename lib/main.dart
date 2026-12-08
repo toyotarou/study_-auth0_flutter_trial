@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:auth0_flutter/auth0_flutter.dart';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 
 /// Auth0 のテナントのドメイン（Auth0 管理画面「設定」タブの「ドメイン」）
 const String auth0Domain = 'dev-ny3pyp5wjffsmuph.us.auth0.com';
@@ -14,6 +15,13 @@ const String auth0CallbackScheme = 'auth0trial';
 
 /// Auth0 の Action（add_course_to_token）が通行証に足す項目の接頭辞（Action のコードと同じ値）
 const String auth0ClaimNamespace = 'https://auth0-flutter-trial.example.com/';
+
+/// 呼び出す API（205 の Laravel）を Auth0 に登録したときの識別子（Auth0 管理画面「API」の「識別子」と同じ値）
+/// ログイン時にこれを渡すと、その API 用の通行証（アクセストークン）が JWT の形で発行される
+const String auth0ApiAudience = 'https://auth0-flutter-trial-api.example.com';
+
+/// 205 の Laravel（toyohide_laravel）の、通行証を確かめて中身を返す API
+const String serverMeUrl = 'http://49.212.175.205:8081/api/auth0-trial/me';
 
 void main() {
   runApp(const Auth0TrialApp());
@@ -43,13 +51,18 @@ class _LoginPageState extends State<LoginPage> {
   /// ログインに成功したときに Auth0 から受け取る通行証（トークン）一式。未ログインなら null
   Credentials? credentials;
 
+  /// サーバ（205 の Laravel）から返ってきた内容。まだ呼んでいなければ空文字
+  String serverResponseText = '';
+
   /// 画面に出すエラーメッセージ。エラーがなければ空文字
   String errorMessage = '';
 
   /// ログイン：Auth0 のログイン画面を開き、終わったら通行証を受け取る
   Future<void> login() async {
     try {
-      final Credentials result = await auth0.webAuthentication(scheme: auth0CallbackScheme).login();
+      final Credentials result = await auth0
+          .webAuthentication(scheme: auth0CallbackScheme)
+          .login(audience: auth0ApiAudience);
       // 確認用：通行証（ID トークン）の中身をすべてコンソールに出す
       // debugPrint('ID トークンの中身: ${const JsonEncoder.withIndent('  ').convert(readIdTokenPayload(result.idToken))}');
       setState(() {
@@ -69,11 +82,33 @@ class _LoginPageState extends State<LoginPage> {
       await auth0.webAuthentication(scheme: auth0CallbackScheme).logout();
       setState(() {
         credentials = null;
+        serverResponseText = '';
         errorMessage = '';
       });
     } on WebAuthenticationException catch (e) {
       setState(() {
         errorMessage = 'ログアウト失敗: ${e.code} / ${e.message}';
+      });
+    }
+  }
+
+  /// サーバに確認：通行証（アクセストークン）を付けて 205 の Laravel を呼び、返ってきた中身を画面に出す
+  Future<void> callServerMe() async {
+    if (credentials == null) {
+      return;
+    }
+    try {
+      final http.Response response = await http.get(
+        Uri.parse(serverMeUrl),
+        headers: <String, String>{'Authorization': 'Bearer ${credentials!.accessToken}', 'Accept': 'application/json'},
+      );
+      final Object? decoded = jsonDecode(response.body);
+      setState(() {
+        serverResponseText = 'HTTP ${response.statusCode}\n${const JsonEncoder.withIndent('  ').convert(decoded)}';
+      });
+    } catch (e) {
+      setState(() {
+        serverResponseText = 'サーバ呼び出し失敗: $e';
       });
     }
   }
@@ -182,6 +217,10 @@ class _LoginPageState extends State<LoginPage> {
                     '管理者メニュー（ステップ11で作ります）',
                     style: TextStyle(color: Colors.blue, fontWeight: FontWeight.bold),
                   ),
+                // サーバ（205 の Laravel）に通行証を見せて、中身を確かめてもらう
+                const SizedBox(height: 16),
+                ElevatedButton(onPressed: callServerMe, child: const Text('サーバに確認')),
+                if (serverResponseText.isNotEmpty) Text(serverResponseText),
               ],
               const SizedBox(height: 24),
               ElevatedButton(onPressed: isLoggedIn ? logout : login, child: Text(isLoggedIn ? 'ログアウト' : 'ログイン')),
