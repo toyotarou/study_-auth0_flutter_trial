@@ -44,6 +44,9 @@ const String memberInitialPassword = '0000';
 /// 新しいパスワードの最低の文字数（馬眼力と同じ）
 const int newPasswordMinLength = 4;
 
+/// 205 の Laravel（toyohide_laravel）の、【ログイン不要】会員番号の人の「パスワードを戻してほしい」お願いを受け付ける API
+const String serverPasswordResetRequestsUrl = 'http://49.212.175.205:8081/api/auth0-trial/password-reset-requests';
+
 void main() {
   runApp(const Auth0TrialApp());
 }
@@ -97,6 +100,13 @@ class _LoginPageState extends State<LoginPage> {
   /// パスワード変更の画面に出すメッセージ。なければ空文字
   String passwordMessage = '';
 
+  /// 【管理者だけ】「パスワードを戻してほしい」お願いの件数（ホームの「利用者一覧」ボタンに赤で出す）
+  int passwordResetRequestCount = 0;
+
+  /// 「パスワードを戻してほしい」ダイアログの会員番号の入力欄
+  /// ダイアログを閉じる動きの途中でも入力欄が使っているので、ダイアログごとに作って捨てず、画面全体で1つ持つ
+  final TextEditingController resetRequestMemberNumberController = TextEditingController();
+
   @override
   void initState() {
     super.initState();
@@ -107,6 +117,7 @@ class _LoginPageState extends State<LoginPage> {
   void dispose() {
     newPasswordController.dispose();
     confirmPasswordController.dispose();
+    resetRequestMemberNumberController.dispose();
     super.dispose();
   }
 
@@ -190,6 +201,8 @@ class _LoginPageState extends State<LoginPage> {
           credentials = saved;
           savedRefreshToken = saved.refreshToken;
         });
+        // 管理者なら、お願いの件数を読む
+        await loadPasswordResetRequestCount();
       }
     } on CredentialsManagerException catch (e) {
       if (!mounted) {
@@ -239,7 +252,11 @@ class _LoginPageState extends State<LoginPage> {
             audience: auth0ApiAudience,
             // offline_access：通行証を更新するための券（リフレッシュトークン）も一緒にもらう
             scopes: <String>{'openid', 'profile', 'email', 'offline_access'},
-            parameters: connection == null ? <String, String>{} : <String, String>{'connection': connection},
+            parameters: <String, String>{
+              // 毎回ログイン画面を出す（前の人のログインの記録で、自動でログインし直さない）
+              'prompt': 'login',
+              'connection': ?connection,
+            },
           );
       // 確認用：通行証（ID トークン）の中身をすべてコンソールに出す
       // debugPrint('ID トークンの中身: ${const JsonEncoder.withIndent('  ').convert(readIdTokenPayload(result.idToken))}');
@@ -248,11 +265,132 @@ class _LoginPageState extends State<LoginPage> {
         savedRefreshToken = result.refreshToken;
         errorMessage = '';
       });
+      // 管理者なら、お願いの件数を読む
+      await loadPasswordResetRequestCount();
     } on WebAuthenticationException catch (e) {
       setState(() {
         errorMessage = 'ログイン失敗: ${e.code} / ${e.message}';
       });
     }
+  }
+
+  /// 【管理者だけ】「パスワードを戻してほしい」お願いの件数を読む（利用者一覧の中で、お願いの日時がある人を数える）
+  /// 管理者でない人・パスワード変更前の人は読まない。読めなかったときは今の件数のまま
+  Future<void> loadPasswordResetRequestCount() async {
+    if (credentials == null) {
+      return;
+    }
+    final Map<String, dynamic> payload = readIdTokenPayload(credentials!.idToken);
+    if (!readRoles(payload).contains('admin') || readMustChangePassword(payload)) {
+      return;
+    }
+    final Credentials? usable = await getUsableCredentials();
+    if (usable == null) {
+      return;
+    }
+    try {
+      final http.Response response = await http.get(
+        Uri.parse(serverUsersUrl),
+        headers: <String, String>{'Authorization': 'Bearer ${usable.accessToken}', 'Accept': 'application/json'},
+      );
+      final Map<String, dynamic> decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode != 200 || decoded['result'] != 'ok') {
+        return;
+      }
+      final List<dynamic> rawUserList = (decoded['users'] as List<dynamic>?) ?? <dynamic>[];
+      final int count = rawUserList
+          .whereType<Map<String, dynamic>>()
+          .where((Map<String, dynamic> user) => user['password_reset_requested_at'] != null)
+          .length;
+      if (mounted) {
+        setState(() => passwordResetRequestCount = count);
+      }
+    } catch (_) {
+      // 件数は目安なので、読めなくても何もしない
+    }
+  }
+
+  /// 【ログイン不要】会員番号の人の「パスワードを戻してほしい」お願いのダイアログを開く（外をタップすれば閉じる）
+  /// 番号が実在するかどうかに関係なく、いつも同じ返事を出す（馬眼力と同じ）
+  Future<void> openPasswordResetRequestDialog() async {
+    // final TextEditingController memberNumberController = TextEditingController();   // 旧：ダイアログごとに作っていた（閉じた直後に捨てて赤い画面になった）
+    final TextEditingController memberNumberController = resetRequestMemberNumberController;
+    memberNumberController.clear();
+    String dialogMessage = '';
+    bool isSending = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setDialogState) {
+            return AlertDialog(
+              title: const Text('パスワードを戻してほしい'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Text('会員番号を入れて「送信」を押してください。管理者が確認して、パスワードを「0000」に戻します。'),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: memberNumberController,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: '会員番号（8桁）'),
+                  ),
+                  if (dialogMessage.isNotEmpty) ...<Widget>[const SizedBox(height: 16), Text(dialogMessage)],
+                ],
+              ),
+              actions: <Widget>[
+                ElevatedButton(
+                  onPressed: isSending
+                      ? null
+                      : () async {
+                          final String memberNumber = memberNumberController.text.trim();
+                          if (memberNumber.isEmpty) {
+                            setDialogState(() => dialogMessage = '会員番号を入れてください。');
+                            return;
+                          }
+                          setDialogState(() {
+                            isSending = true;
+                            dialogMessage = '';
+                          });
+                          String resultMessage;
+                          try {
+                            final http.Response response = await http.post(
+                              Uri.parse(serverPasswordResetRequestsUrl),
+                              headers: <String, String>{
+                                'Accept': 'application/json',
+                                'Content-Type': 'application/json',
+                              },
+                              body: jsonEncode(<String, String>{'username': memberNumber}),
+                            );
+                            if (response.statusCode == 200) {
+                              resultMessage = '受け付けました。管理者が確認して、パスワードを「0000」に戻します。戻ったら、「0000」でログインして新しいパスワードを決めてください。';
+                            } else if (response.statusCode == 429) {
+                              resultMessage = '回数が多すぎます。1分ほど待ってから、もう一度お試しください。';
+                            } else {
+                              resultMessage = '送れませんでした（HTTP ${response.statusCode}）。もう一度お試しください。';
+                            }
+                          } catch (e) {
+                            resultMessage = '通信に失敗しました: $e';
+                          }
+                          if (!dialogContext.mounted) {
+                            return;
+                          }
+                          setDialogState(() {
+                            isSending = false;
+                            dialogMessage = resultMessage;
+                          });
+                        },
+                  child: const Text('送信'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    // memberNumberController.dispose();   // 旧：閉じる動きの途中で捨ててしまい、赤い画面になった。捨てるのは画面の dispose で行う
   }
 
   /// ログアウト：Auth0 側のログイン状態を消し、手元の通行証も捨てる
@@ -262,6 +400,7 @@ class _LoginPageState extends State<LoginPage> {
       setState(() {
         credentials = null;
         savedRefreshToken = null;
+        passwordResetRequestCount = 0;
         serverResponseText = '';
         errorMessage = '';
       });
@@ -529,9 +668,19 @@ class _LoginPageState extends State<LoginPage> {
                             ),
                           )
                           // 利用者一覧から戻ってきたら通行証を更新する（自分のコースを変えたときに、ホーム画面へすぐ反映させるため）
-                          .then((_) => refreshCredentials());
+                          // .then((_) => refreshCredentials());   // 旧（ステップ11-4）
+                          // あわせて、お願いの件数も読み直す（0000に戻したら減る）
+                          .then((_) async {
+                            await refreshCredentials();
+                            await loadPasswordResetRequestCount();
+                          });
                     },
-                    child: const Text('利用者一覧'),
+                    // child: const Text('利用者一覧'),   // 旧（ステップ11-3）
+                    // 「パスワードを戻してほしい」お願いがあれば、件数を赤で出す（馬眼力の管理メニューの赤い印）
+                    child: Text(
+                      passwordResetRequestCount > 0 ? '利用者一覧（お願い $passwordResetRequestCount件）' : '利用者一覧',
+                      style: passwordResetRequestCount > 0 ? const TextStyle(color: Colors.red) : null,
+                    ),
                   ),
                 // 通行証を更新する（他の管理者にコースを変えてもらったときなどに、ログアウトせずに反映させる）
                 const SizedBox(height: 16),
@@ -550,6 +699,8 @@ class _LoginPageState extends State<LoginPage> {
                   onPressed: () => login(connection: memberNumberConnection),
                   child: const Text('会員番号でログイン'),
                 ),
+                const SizedBox(height: 8),
+                TextButton(onPressed: openPasswordResetRequestDialog, child: const Text('会員番号の方：パスワードを戻してほしい')),
               ],
               if (errorMessage.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 24),
@@ -578,6 +729,7 @@ class TrialUser {
     required this.course,
     required this.courseExpiresAt,
     this.username,
+    this.passwordResetRequestedAt,
   });
 
   factory TrialUser.fromJson(Map<String, dynamic> json) {
@@ -585,6 +737,7 @@ class TrialUser {
       userId: (json['user_id'] ?? '').toString(),
       email: (json['email'] ?? '').toString(),
       username: json['username']?.toString(),
+      passwordResetRequestedAt: json['password_reset_requested_at']?.toString(),
       course: json['course']?.toString(),
       courseExpiresAt: json['course_expires_at']?.toString(),
     );
@@ -598,6 +751,9 @@ class TrialUser {
 
   /// 会員番号（Auth0 のユーザー名）。メールの人は null
   final String? username;
+
+  /// 「パスワードを戻してほしい」お願いの日時。お願いがなければ null（管理者が0000に戻すと消える）
+  final String? passwordResetRequestedAt;
 
   /// 一覧などに出す名前：メールアドレスがあればメールアドレス、なければ会員番号
   String get displayName => email.isNotEmpty ? email : '会員番号: ${username ?? '(なし)'}';
@@ -613,6 +769,7 @@ class TrialUser {
       'user_id': userId,
       'email': email,
       'username': username,
+      'password_reset_requested_at': passwordResetRequestedAt,
       'course': course,
       'course_expires_at': courseExpiresAt,
     };
@@ -711,12 +868,32 @@ class _UserManagementPageState extends State<UserManagementPage> {
     }
   }
 
+  /// 【管理者だけ】会員番号の人のパスワードを 0000 に戻すよう、205 の Laravel に頼む。うまくいけば空文字、だめならエラーメッセージを返す
+  Future<String> resetMemberPassword(TrialUser user) async {
+    try {
+      final http.Response response = await http.post(
+        Uri.parse('$serverUsersUrl/${Uri.encodeComponent(user.userId)}/password-reset'),
+        headers: <String, String>{'Authorization': 'Bearer ${widget.accessToken}', 'Accept': 'application/json'},
+      );
+      final Map<String, dynamic> decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode == 200 && decoded['result'] == 'ok') {
+        return '';
+      }
+      return 'HTTP ${response.statusCode} / ${decoded['message'] ?? ''}';
+    } catch (e) {
+      return '送信に失敗しました: $e';
+    }
+  }
+
   /// コースと期限を変えるダイアログを開く（外をタップすれば閉じる）
   Future<void> openCourseDialog(TrialUser user) async {
     String selectedCourse = courseList.contains(user.course) ? user.course! : 'standard';
     DateTime? selectedExpiresAt = user.courseExpiresAt == null ? null : DateTime.tryParse(user.courseExpiresAt!);
     String dialogErrorMessage = '';
     bool isSending = false;
+
+    /// 0000に戻したときの知らせ。なければ空文字
+    String dialogInfoMessage = '';
 
     await showDialog<void>(
       context: context,
@@ -767,6 +944,50 @@ class _UserManagementPageState extends State<UserManagementPage> {
                       ),
                     ],
                   ),
+                  // 会員番号の人（メールアドレスなし）だけ：パスワードを0000に戻す
+                  if (user.email.isEmpty) ...<Widget>[
+                    const SizedBox(height: 16),
+                    if (user.passwordResetRequestedAt != null)
+                      const Text('パスワードを戻してほしいお願いがあります', style: TextStyle(color: Colors.red)),
+                    OutlinedButton(
+                      onPressed: isSending
+                          ? null
+                          : () async {
+                              setDialogState(() {
+                                isSending = true;
+                                dialogErrorMessage = '';
+                                dialogInfoMessage = '';
+                              });
+                              final String resultMessage = await resetMemberPassword(user);
+                              if (!dialogContext.mounted) {
+                                return;
+                              }
+                              if (resultMessage.isEmpty) {
+                                // お願いが片付いたので、その行の赤い印をすぐに消す
+                                replaceUserInList(
+                                  TrialUser(
+                                    userId: user.userId,
+                                    email: user.email,
+                                    username: user.username,
+                                    course: user.course,
+                                    courseExpiresAt: user.courseExpiresAt,
+                                  ),
+                                );
+                                setDialogState(() {
+                                  isSending = false;
+                                  dialogInfoMessage = '「0000」に戻しました。7日以内に、新しいパスワードに変えてもらってください。';
+                                });
+                              } else {
+                                setDialogState(() {
+                                  isSending = false;
+                                  dialogErrorMessage = resultMessage;
+                                });
+                              }
+                            },
+                      child: const Text('パスワードを0000に戻す'),
+                    ),
+                  ],
+                  if (dialogInfoMessage.isNotEmpty) Text(dialogInfoMessage),
                   if (dialogErrorMessage.isNotEmpty)
                     Text(dialogErrorMessage, style: const TextStyle(color: Colors.red)),
                 ],
@@ -792,6 +1013,7 @@ class _UserManagementPageState extends State<UserManagementPage> {
                                 userId: user.userId,
                                 email: user.email,
                                 username: user.username,
+                                passwordResetRequestedAt: user.passwordResetRequestedAt,
                                 course: selectedCourse,
                                 courseExpiresAt: selectedExpiresAt == null ? null : formatDate(selectedExpiresAt!),
                               ),
@@ -902,8 +1124,13 @@ class _UserManagementPageState extends State<UserManagementPage> {
               itemBuilder: (BuildContext context, int index) {
                 final TrialUser user = userList[index];
                 return ListTile(
+                  // 「パスワードを戻してほしい」お願いのある人には赤い印（馬眼力の赤い印）
+                  leading: user.passwordResetRequestedAt != null ? const Icon(Icons.error, color: Colors.red) : null,
                   title: Text(user.displayName),
-                  subtitle: Text('コース: ${user.course ?? '(なし)'} / 期限: ${user.courseExpiresAt ?? '(なし)'}'),
+                  subtitle: Text(
+                    'コース: ${user.course ?? '(なし)'} / 期限: ${user.courseExpiresAt ?? '(なし)'}'
+                    '${user.passwordResetRequestedAt != null ? '\nパスワードを戻してほしいお願いがあります' : ''}',
+                  ),
                   trailing: const Icon(Icons.edit),
                   onTap: () => openCourseDialog(user),
                 );
