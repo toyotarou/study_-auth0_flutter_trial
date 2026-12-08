@@ -35,6 +35,15 @@ const String serverMemberNumbersUrl = 'http://49.212.175.205:8081/api/auth0-tria
 /// 会員番号の人（メールアドレスなし）の入れ物（Auth0 のデータベース接続の名前）
 const String memberNumberConnection = 'member-number-users';
 
+/// 205 の Laravel（toyohide_laravel）の、自分のパスワードを変える API
+const String serverMyPasswordUrl = 'http://49.212.175.205:8081/api/auth0-trial/me/password';
+
+/// 会員番号の人の初期パスワード（新しいパスワードには使えない。馬眼力と同じ）
+const String memberInitialPassword = '0000';
+
+/// 新しいパスワードの最低の文字数（馬眼力と同じ）
+const int newPasswordMinLength = 4;
+
 void main() {
   runApp(const Auth0TrialApp());
 }
@@ -76,10 +85,95 @@ class _LoginPageState extends State<LoginPage> {
   /// 起動直後に、端末に保存された通行証を確かめている最中か
   bool isCheckingSavedCredentials = true;
 
+  /// パスワード変更の画面：新しいパスワードの入力欄
+  final TextEditingController newPasswordController = TextEditingController();
+
+  /// パスワード変更の画面：確認用（もう一度）の入力欄
+  final TextEditingController confirmPasswordController = TextEditingController();
+
+  /// パスワード変更を送信している最中か
+  bool isSendingPassword = false;
+
+  /// パスワード変更の画面に出すメッセージ。なければ空文字
+  String passwordMessage = '';
+
   @override
   void initState() {
     super.initState();
     restoreSavedCredentials();
+  }
+
+  @override
+  void dispose() {
+    newPasswordController.dispose();
+    confirmPasswordController.dispose();
+    super.dispose();
+  }
+
+  /// パスワードを変える（初期パスワード 0000 のままの人）
+  /// 入力を確かめてから 205 の Laravel に送り、成功したら通行証を取り替える
+  /// （取り替えのときに Action が動き、「変更が必要」の印のない通行証になるので、そのままホーム画面に切り替わる）
+  Future<void> changeMyPassword() async {
+    final String newPassword = newPasswordController.text.trim();
+    final String confirmPassword = confirmPasswordController.text.trim();
+
+    // 馬眼力のパスワード変更画面と同じ決まり
+    if (newPassword.length < newPasswordMinLength) {
+      setState(() => passwordMessage = '$newPasswordMinLength文字以上にしてください。');
+      return;
+    }
+    if (newPassword == memberInitialPassword) {
+      setState(() => passwordMessage = '「$memberInitialPassword」は使えません。');
+      return;
+    }
+    if (newPassword != confirmPassword) {
+      setState(() => passwordMessage = '確認用のパスワードが一致しません。');
+      return;
+    }
+
+    setState(() {
+      isSendingPassword = true;
+      passwordMessage = '';
+    });
+
+    final Credentials? usable = await getUsableCredentials();
+    if (usable == null) {
+      setState(() => isSendingPassword = false);
+      return;
+    }
+
+    try {
+      final http.Response response = await http.post(
+        Uri.parse(serverMyPasswordUrl),
+        headers: <String, String>{
+          'Authorization': 'Bearer ${usable.accessToken}',
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode(<String, String>{'new_password': newPassword}),
+      );
+      final Map<String, dynamic> decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (!mounted) {
+        return;
+      }
+      if (response.statusCode == 200 && decoded['result'] == 'ok') {
+        newPasswordController.clear();
+        confirmPasswordController.clear();
+        setState(() => passwordMessage = '');
+        // 通行証を取り替える（印のない通行証になれば、ホーム画面に切り替わる）
+        await refreshCredentials();
+      } else {
+        setState(() => passwordMessage = '変えられませんでした: HTTP ${response.statusCode} / ${decoded['message'] ?? ''}');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => passwordMessage = '通信に失敗しました: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => isSendingPassword = false);
+      }
+    }
   }
 
   /// 起動したとき：端末の安全な保存場所（credentialsManager）に通行証が残っていれば取り出して、ログイン中にする
@@ -286,6 +380,11 @@ class _LoginPageState extends State<LoginPage> {
     return DateTime.tryParse(value);
   }
 
+  /// 通行証に「パスワードの変更が必要」の印があるか（初期パスワード 0000 のままの人）
+  bool readMustChangePassword(Map<String, dynamic> payload) {
+    return payload['${auth0ClaimNamespace}must_change_password'] == true;
+  }
+
   /// 通行証に書かれた役割（Auth0 のロール）の一覧。書かれていなければ空
   List<String> readRoles(Map<String, dynamic> payload) {
     final Object? value = payload['${auth0ClaimNamespace}roles'];
@@ -336,6 +435,48 @@ class _LoginPageState extends State<LoginPage> {
     final DateTime? courseExpiresAt = readCourseExpiresAt(idTokenPayload);
     final List<String> roles = readRoles(idTokenPayload);
     final bool isAdmin = roles.contains('admin');
+
+    // 初期パスワード（0000）のままの人には、ホーム画面の代わりにパスワード変更の画面だけを出す（馬眼力と同じ）
+    if (isLoggedIn && readMustChangePassword(idTokenPayload)) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('パスワードの変更')),
+        body: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              const Text('初期パスワードのままです。新しいパスワードを決めてください。', style: TextStyle(fontSize: 16)),
+              const SizedBox(height: 8),
+              const Text('（$newPasswordMinLength文字以上。「$memberInitialPassword」は使えません）'),
+              const SizedBox(height: 24),
+              TextField(
+                controller: newPasswordController,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: '新しいパスワード'),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: confirmPasswordController,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: 'もう一度'),
+              ),
+              const SizedBox(height: 24),
+              ElevatedButton(onPressed: isSendingPassword ? null : changeMyPassword, child: const Text('送信')),
+              if (passwordMessage.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 16),
+                Text(passwordMessage, style: const TextStyle(color: Colors.red)),
+              ],
+              if (errorMessage.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 16),
+                Text(errorMessage, style: const TextStyle(color: Colors.red)),
+              ],
+              const SizedBox(height: 32),
+              OutlinedButton(onPressed: isSendingPassword ? null : logout, child: const Text('ログアウト')),
+            ],
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       appBar: AppBar(title: const Text('Auth0 お試し')),
