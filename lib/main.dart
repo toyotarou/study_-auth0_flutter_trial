@@ -67,6 +67,68 @@ class _LoginPageState extends State<LoginPage> {
   /// 画面に出すエラーメッセージ。エラーがなければ空文字
   String errorMessage = '';
 
+  /// 起動直後に、端末に保存された通行証を確かめている最中か
+  bool isCheckingSavedCredentials = true;
+
+  @override
+  void initState() {
+    super.initState();
+    restoreSavedCredentials();
+  }
+
+  /// 起動したとき：端末の安全な保存場所（credentialsManager）に通行証が残っていれば取り出して、ログイン中にする
+  /// 通行証の期限が切れていても、保存係が更新用の券（リフレッシュトークン）で自動で取り替えてくれる
+  Future<void> restoreSavedCredentials() async {
+    try {
+      final bool hasSavedCredentials = await auth0.credentialsManager.hasValidCredentials();
+      if (hasSavedCredentials) {
+        final Credentials saved = await auth0.credentialsManager.credentials();
+        if (!mounted) {
+          return;
+        }
+        setState(() {
+          credentials = saved;
+          savedRefreshToken = saved.refreshToken;
+        });
+      }
+    } on CredentialsManagerException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        errorMessage = '保存された通行証を読めませんでした。ログインし直してください: ${e.code} / ${e.message}';
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          isCheckingSavedCredentials = false;
+        });
+      }
+    }
+  }
+
+  /// サーバを呼ぶ前に、保存係から使える通行証をもらう（期限切れなら保存係が自動で取り替える）
+  /// 取り替わっていれば画面の通行証も入れ替える。もらえなければ null
+  Future<Credentials?> getUsableCredentials() async {
+    try {
+      final Credentials current = await auth0.credentialsManager.credentials();
+      if (mounted) {
+        setState(() {
+          credentials = current;
+          savedRefreshToken = current.refreshToken ?? savedRefreshToken;
+        });
+      }
+      return current;
+    } on CredentialsManagerException catch (e) {
+      if (mounted) {
+        setState(() {
+          errorMessage = '通行証を取り出せませんでした。ログインし直してください: ${e.code} / ${e.message}';
+        });
+      }
+      return null;
+    }
+  }
+
   /// ログイン：Auth0 のログイン画面を開き、終わったら通行証を受け取る
   Future<void> login() async {
     try {
@@ -120,13 +182,30 @@ class _LoginPageState extends State<LoginPage> {
     }
     try {
       final Credentials result = await auth0.api.renewCredentials(refreshToken: refreshToken);
+
+      // 取り替えた通行証を、端末の保存場所にも書き戻す（書き戻さないと、アプリを閉じたときに古い通行証に戻ってしまう）
+      // 新しい券が返ってこなかったときは、今の券を付けて保存する（券を失うと、次に起動したときに自動で更新できなくなる）
+      final Credentials toStore = (result.refreshToken != null)
+          ? result
+          : Credentials(
+              idToken: result.idToken,
+              accessToken: result.accessToken,
+              refreshToken: refreshToken,
+              expiresAt: result.expiresAt,
+              scopes: result.scopes,
+              user: result.user,
+              tokenType: result.tokenType,
+            );
+
+      await auth0.credentialsManager.storeCredentials(toStore);
+
       if (!mounted) {
         return;
       }
       setState(() {
-        credentials = result;
+        credentials = toStore;
         // 新しい券が返ってきたときだけ取り替える（返ってこなければ今の券を使い続ける）
-        savedRefreshToken = result.refreshToken ?? refreshToken;
+        savedRefreshToken = toStore.refreshToken;
         serverResponseText = '';
         errorMessage = '';
       });
@@ -137,6 +216,13 @@ class _LoginPageState extends State<LoginPage> {
       setState(() {
         errorMessage = '通行証の更新に失敗: ${e.statusCode} / ${e.message}';
       });
+    } on CredentialsManagerException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        errorMessage = '通行証の保存に失敗: ${e.code} / ${e.message}';
+      });
     }
   }
 
@@ -145,10 +231,15 @@ class _LoginPageState extends State<LoginPage> {
     if (credentials == null) {
       return;
     }
+    // 保存係から使える通行証をもらう（期限切れの通行証でサーバに断られないようにする）
+    final Credentials? usable = await getUsableCredentials();
+    if (usable == null) {
+      return;
+    }
     try {
       final http.Response response = await http.get(
         Uri.parse(serverMeUrl),
-        headers: <String, String>{'Authorization': 'Bearer ${credentials!.accessToken}', 'Accept': 'application/json'},
+        headers: <String, String>{'Authorization': 'Bearer ${usable.accessToken}', 'Accept': 'application/json'},
       );
       final Object? decoded = jsonDecode(response.body);
       setState(() {
@@ -220,6 +311,14 @@ class _LoginPageState extends State<LoginPage> {
   ///
   @override
   Widget build(BuildContext context) {
+    // 起動直後、保存された通行証を確かめている間は、くるくる回る表示だけを出す
+    if (isCheckingSavedCredentials) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Auth0 お試し')),
+        body: const Center(child: CircularProgressIndicator()),
+      );
+    }
+
     final bool isLoggedIn = credentials != null;
 
     final Map<String, dynamic> idTokenPayload = isLoggedIn
@@ -268,12 +367,16 @@ class _LoginPageState extends State<LoginPage> {
                 // 管理者メニュー：利用者一覧（コースと期限の変更）を開く
                 if (isAdmin)
                   ElevatedButton(
-                    onPressed: () {
+                    onPressed: () async {
+                      // 保存係から使える通行証をもらってから開く（期限切れの通行証でサーバに断られないようにする）
+                      final Credentials? usable = await getUsableCredentials();
+                      if (usable == null || !context.mounted) {
+                        return;
+                      }
                       Navigator.of(context)
                           .push(
                             MaterialPageRoute<void>(
-                              builder: (BuildContext context) =>
-                                  UserManagementPage(accessToken: credentials!.accessToken),
+                              builder: (BuildContext context) => UserManagementPage(accessToken: usable.accessToken),
                             ),
                           )
                           // 利用者一覧から戻ってきたら通行証を更新する（自分のコースを変えたときに、ホーム画面へすぐ反映させるため）
