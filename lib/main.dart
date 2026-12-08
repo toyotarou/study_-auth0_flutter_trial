@@ -51,7 +51,7 @@ class _LoginPageState extends State<LoginPage> {
     try {
       final Credentials result = await auth0.webAuthentication(scheme: auth0CallbackScheme).login();
       // 確認用：通行証（ID トークン）の中身をすべてコンソールに出す
-      debugPrint('ID トークンの中身: ${const JsonEncoder.withIndent('  ').convert(readIdTokenPayload(result.idToken))}');
+      // debugPrint('ID トークンの中身: ${const JsonEncoder.withIndent('  ').convert(readIdTokenPayload(result.idToken))}');
       setState(() {
         credentials = result;
         errorMessage = '';
@@ -104,6 +104,15 @@ class _LoginPageState extends State<LoginPage> {
     return DateTime.tryParse(value);
   }
 
+  /// 通行証に書かれた役割（Auth0 のロール）の一覧。書かれていなければ空
+  List<String> readRoles(Map<String, dynamic> payload) {
+    final Object? value = payload['${auth0ClaimNamespace}roles'];
+    if (value is! List) {
+      return <String>[];
+    }
+    return value.whereType<String>().toList();
+  }
+
   /// コースが使えるか（期限の日の終わりまで使える。期限なし・期限切れは使えない）
   bool isCourseAvailable(DateTime? courseExpiresAt) {
     if (courseExpiresAt == null) {
@@ -130,9 +139,13 @@ class _LoginPageState extends State<LoginPage> {
   Widget build(BuildContext context) {
     final bool isLoggedIn = credentials != null;
 
-    final Map<String, dynamic> idTokenPayload = isLoggedIn ? readIdTokenPayload(credentials!.idToken) : <String, dynamic>{};
+    final Map<String, dynamic> idTokenPayload = isLoggedIn
+        ? readIdTokenPayload(credentials!.idToken)
+        : <String, dynamic>{};
     final String course = readCourse(idTokenPayload);
     final DateTime? courseExpiresAt = readCourseExpiresAt(idTokenPayload);
+    final List<String> roles = readRoles(idTokenPayload);
+    final bool isAdmin = roles.contains('admin');
 
     return Scaffold(
       appBar: AppBar(title: const Text('Auth0 お試し')),
@@ -153,12 +166,22 @@ class _LoginPageState extends State<LoginPage> {
                 // コースと期限（Action が通行証に書き込んだもの）による出し分け
                 const SizedBox(height: 16),
                 Text('コース: $course'),
-                Text('コースの期限: ${courseExpiresAt == null ? '(なし)' : '${courseExpiresAt.year}-${courseExpiresAt.month.toString().padLeft(2, '0')}-${courseExpiresAt.day.toString().padLeft(2, '0')}'}'),
+                Text(
+                  'コースの期限: ${courseExpiresAt == null ? '(なし)' : '${courseExpiresAt.year}-${courseExpiresAt.month.toString().padLeft(2, '0')}-${courseExpiresAt.day.toString().padLeft(2, '0')}'}',
+                ),
                 const SizedBox(height: 8),
                 Text(
                   isCourseAvailable(courseExpiresAt) ? courseContentText(course) : '期限が切れています。事務局へご連絡ください',
                   style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                 ),
+                // 役割（Auth0 のロール）による出し分け
+                const SizedBox(height: 16),
+                Text('役割: ${roles.isEmpty ? '(なし)' : roles.join(', ')}'),
+                if (isAdmin)
+                  const Text(
+                    '管理者メニュー（ステップ11で作ります）',
+                    style: TextStyle(color: Colors.blue, fontWeight: FontWeight.bold),
+                  ),
               ],
               const SizedBox(height: 24),
               ElevatedButton(onPressed: isLoggedIn ? logout : login, child: Text(isLoggedIn ? 'ログアウト' : 'ログイン')),
